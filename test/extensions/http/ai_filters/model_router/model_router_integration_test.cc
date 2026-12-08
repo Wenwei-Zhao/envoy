@@ -41,6 +41,14 @@ constexpr absl::string_view ClaudeSonnetUnaryResponse = R"({
   "usage": {"input_tokens": 12, "output_tokens": 6}
 })";
 
+// Where a Gemini Interactions request goes on Vertex AI, and an answer to one.
+constexpr absl::string_view InteractionsPath = "/v1/projects/acme/locations/global/interactions";
+
+constexpr absl::string_view InteractionsUnaryResponse = R"({
+  "object": "interaction", "status": "completed", "model": "gemini-fallback",
+  "steps": [{"type": "model_output", "content": [{"type": "text", "text": "Hello from Gemini."}]}]
+})";
+
 constexpr std::pair<absl::string_view, absl::string_view> ClaudeStreamEvents[] = {
     {"message_start",
      R"({"type":"message_start","message":{"id":"msg_01","type":"message",)"
@@ -97,6 +105,9 @@ typed_config:
         host_and_port: "api.anthropic.com"
         binding:
           uri_pattern: "/v1/messages"
+      - name: vertex
+        llm_protocol: GEMINI_INTERACTIONS
+        host_and_port: "aiplatform.googleapis.com"
       models:
       - name: antroclaude-haiku
         provider: anthropic
@@ -108,11 +119,21 @@ typed_config:
         model: "claude-sonnet-5-5"
         api_key:
           inline_string: "Bearer ANTHROPIC_KEY"
+      - name: vertex-primary
+        provider: vertex
+        model: "gemini-primary"
+      - name: vertex-fallback
+        provider: vertex
+        model: "gemini-fallback"
       routes:
       - requested_model: "send_me_to_anthropic"
         targets:
         - model: antroclaude-haiku
         - model: antroclaude-sonnet
+      - requested_model: "gemini-primary"
+        targets:
+        - model: vertex-primary
+        - model: vertex-fallback
 )EOF";
 
 constexpr absl::string_view RouterWithUpstreamAiProtocolManagerConfig = R"EOF(
@@ -209,6 +230,20 @@ public:
               (*gemini_route
                     ->mutable_typed_per_filter_config())["envoy.filters.http.ai_protocol_manager"]
                   .PackFrom(gemini_per_route);
+
+          auto* interactions_route = virtual_host->add_routes();
+          interactions_route->mutable_match()->set_path(std::string(InteractionsPath));
+          interactions_route->mutable_route()->set_cluster("anthropic_cluster");
+          *interactions_route->mutable_route()->mutable_retry_policy() = *retry_policy;
+
+          envoy::extensions::filters::http::ai_protocol_manager::v3::AiProtocolManagerPerRoute
+              interactions_per_route;
+          interactions_per_route.mutable_request()->set_llm_protocol(
+              envoy::type::ai::v3::GEMINI_INTERACTIONS);
+          std::ignore =
+              (*interactions_route
+                    ->mutable_typed_per_filter_config())["envoy.filters.http.ai_protocol_manager"]
+                  .PackFrom(interactions_per_route);
 
           hcm.clear_http_filters();
           TestUtility::loadFromYaml(std::string(DownstreamAiProtocolManagerConfig),
@@ -353,6 +388,66 @@ TEST_P(ModelRouterIntegrationTest, MultiModelFallbackAcrossRetries) {
   EXPECT_EQ(reply["usage"]["completion_tokens"], 6);
 
   EXPECT_EQ(2, test_server_->counter("cluster.anthropic_cluster.upstream_rq_total")->value());
+}
+
+// A Gemini Interactions request falls back within its API, which no transcoding pack converts:
+// each attempt carries the client's payload with only that attempt's model written into it, and
+// the response comes back as the backend sent it, naming the model that answered.
+TEST_P(ModelRouterIntegrationTest, GeminiInteractionsFallbackAcrossRetries) {
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  const nlohmann::json request_body = {
+      {"model", "gemini-primary"},
+      {"input", Question},
+      {"generation_config", {{"max_output_tokens", 1024}}},
+      {"store", false},
+  };
+  IntegrationStreamDecoderPtr response = codec_client_->makeRequestWithBody(
+      Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                     {":path", std::string(InteractionsPath)},
+                                     {":scheme", "http"},
+                                     {":authority", "ai-gateway.example.com"},
+                                     {"content-type", "application/json"}},
+      request_body.dump());
+
+  // Attempt 1 asks for the primary model, and is refused with a 429.
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  EXPECT_THAT(upstream_request_->headers(),
+              ContainsHeader(Http::Headers::get().Path, std::string(InteractionsPath)));
+  EXPECT_EQ(nlohmann::json::parse(upstream_request_->body().toString()), request_body);
+
+  // As above, `connection: close` keeps the retry off the connection the 429 came on.
+  upstream_request_->encodeHeaders(
+      Http::TestResponseHeaderMapImpl{{":status", "429"}, {"connection", "close"}}, true);
+  ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
+  fake_upstream_connection_.reset();
+
+  // Attempt 2 asks for the fallback model, in a payload that is otherwise the client's.
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  EXPECT_THAT(upstream_request_->headers(),
+              ContainsHeader(Http::Headers::get().Path, std::string(InteractionsPath)));
+  nlohmann::json fallback_body = request_body;
+  fallback_body["model"] = "gemini-fallback";
+  EXPECT_EQ(nlohmann::json::parse(upstream_request_->body().toString()), fallback_body);
+
+  upstream_request_->encodeHeaders(
+      Http::TestResponseHeaderMapImpl{{":status", "200"}, {"content-type", "application/json"}},
+      false);
+  upstream_request_->encodeData(std::string(InteractionsUnaryResponse), true);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  ASSERT_THAT(response->headers(), Http::HttpStatusIs("200")) << response->body();
+  EXPECT_EQ(nlohmann::json::parse(response->body()),
+            nlohmann::json::parse(InteractionsUnaryResponse));
+
+  EXPECT_EQ(2, test_server_->counter("cluster.anthropic_cluster.upstream_rq_total")->value());
+  EXPECT_EQ(0, test_server_->counter("ai_protocol_manager.transcoder.transcoded")->value());
+  EXPECT_EQ(0, test_server_->counter("ai_protocol_manager.transcoder.failed")->value());
 }
 
 TEST_P(ModelRouterIntegrationTest, GeminiSseStreamGenerateContentToAnthropicMessages) {
