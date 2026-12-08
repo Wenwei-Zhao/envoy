@@ -120,6 +120,22 @@ TEST(DetectLlmProtocolTest, ResponsesIsDetectedByPathOnly) {
   }
 }
 
+// The Interactions API takes a `model` and an `input` like the Responses API, so it is detected by
+// its path too: the Gemini API's, or Vertex AI's under a project and a location.
+TEST(DetectLlmProtocolTest, InteractionsIsDetectedByPathOnly) {
+  constexpr absl::string_view payload = R"({"model":"gemini-3.8-flash","input":"hi"})";
+  for (const absl::string_view path : {
+           "/v1beta/interactions",
+           "/v1/projects/my-project/locations/global/interactions",
+           "/v1beta1/projects/my-project/locations/us/interactions?alt=json",
+       }) {
+    EXPECT_EQ(detect(path, payload), LLMProtocol::GeminiInteractions) << path;
+  }
+  // The API's other methods, such as cancelling an interaction, take no such payload.
+  EXPECT_EQ(detect("/v1beta/interactions/int_1/cancel", "{}"), LLMProtocol::Unspecified);
+  EXPECT_EQ(detect("/generate", payload), LLMProtocol::Unspecified);
+}
+
 TEST(DetectLlmProtocolTest, ExclusivePayloadMarkers) {
   EXPECT_EQ(fromPayload(R"({"contents":[{"parts":[{"text":"hi"}]}]})"),
             LLMProtocol::GeminiGenerateContent);

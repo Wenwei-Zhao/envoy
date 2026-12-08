@@ -79,6 +79,7 @@ LLMProtocol detectLlmProtocol(const Http::RequestHeaderMap& headers, const nlohm
       {"/v1/messages", LLMProtocol::AnthropicMessages},
       {":generateContent", LLMProtocol::GeminiGenerateContent},
       {":streamGenerateContent", LLMProtocol::GeminiGenerateContent},
+      {"/interactions", LLMProtocol::GeminiInteractions},
   };
   const absl::string_view path = Http::PathUtil::removeQueryAndFragment(headers.getPathValue());
   for (const auto& [suffix, protocol] : PathSuffixes) {
