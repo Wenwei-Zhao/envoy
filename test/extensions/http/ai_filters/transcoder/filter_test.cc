@@ -1121,6 +1121,113 @@ TEST_F(TranscoderFilterTest, EncodeSseCountsFailureWhenStreamCannotBeFinished) {
   EXPECT_EQ(counterValue("transcoded"), 0);
 }
 
+// ---------------------------------------------------------------------------
+// Gemini Interactions, which has no transcoding pack, bound for a backend that speaks it too.
+
+// Where a Gemini Interactions request goes on Vertex AI. Its body names the model.
+constexpr absl::string_view InteractionsPath = "/v1/projects/acme/locations/global/interactions";
+
+// Neither leg converts the request, which never takes the IR's shape: it leaves as it arrived but
+// for the resolved model. Its response comes back as the backend sent it, naming the model that
+// ran. Nothing is counted as transcoded, or as failed.
+TEST_F(TranscoderFilterTest, InteractionsBypassesConversionButForTheResolvedModel) {
+  request_headers_ =
+      Http::TestRequestHeaderMapImpl{{":method", "POST"}, {":path", std::string(InteractionsPath)}};
+  setInstruction(FilterStateKeys::ModelResolved, "gemini-3.8-flash");
+  const std::string payload = R"({
+    "model": "gemini-3.5-flash",
+    "input": [{"type": "user_input", "content": [{"type": "text", "text": "Hi"}]}],
+    "system_instruction": "Be concise.",
+    "generation_config": {"temperature": 0.2, "max_output_tokens": 64},
+    "tools": [{"type": "function", "name": "get_weather", "parameters": {"type": "object"}}],
+    "stream": false
+  })";
+
+  // The backend, which nobody names, is taken to speak the client's API.
+  const AiFilterContext context = makeContext(LLMProtocol::GeminiInteractions);
+  FilterManager manager(
+      {std::make_shared<TranscoderFilter>(
+           makeConfig(TranscoderProto::TO_IR, TranscoderProto::FROM_IR), context),
+       std::make_shared<TranscoderFilter>(
+           makeConfig(TranscoderProto::FROM_IR, TranscoderProto::TO_IR), context)});
+  runDecodeChain(manager, payload);
+
+  ASSERT_TRUE(status_.ok()) << status_;
+  EXPECT_EQ(local_reply_code_, Http::Code::OK);
+  nlohmann::json expected = nlohmann::json::parse(payload);
+  expected["model"] = "gemini-3.8-flash";
+  EXPECT_EQ(forwarded(), expected);
+  EXPECT_EQ(request_headers_.getPathValue(), InteractionsPath);
+
+  const std::string response =
+      R"({"id":"int_1","status":"completed","model":"gemini-3.8-flash",)"
+      R"("steps":[{"type":"model_output","content":[{"type":"text","text":"Hello!"}]}]})";
+  EXPECT_EQ(nlohmann::json::parse(runResponse(manager, response, /*sse=*/false)),
+            nlohmann::json::parse(response));
+  EXPECT_EQ(counterValue("transcoded"), 0);
+  EXPECT_EQ(counterValue("failed"), 0);
+  EXPECT_EQ(counterValue("unresolved"), 0);
+}
+
+// The resolved model replaces the model a request names. A request that names none, here one for
+// an agent, is not given one.
+TEST_F(TranscoderFilterTest, InteractionsRequestThatNamesNoModelIsGivenNone) {
+  setInstruction(FilterStateKeys::ModelResolved, "gemini-3.8-flash");
+  const std::string payload = R"({"agent":"deep-research-preview-04-2026","input":"Hi"})";
+
+  runSingleDecode(TranscoderProto::FROM_IR, LLMProtocol::GeminiInteractions, payload,
+                  InteractionsPath);
+
+  ASSERT_TRUE(status_.ok()) << status_;
+  EXPECT_EQ(local_reply_code_, Http::Code::OK);
+  EXPECT_EQ(forwarded(), nlohmann::json::parse(payload));
+}
+
+// A binding to send such a request in is not applied yet. Rather than drop it, the request fails
+// with a 500, as for any instruction that cannot be followed, counted as `unresolved`.
+TEST_F(TranscoderFilterTest, InteractionsRequestWithABindingIsRejected) {
+  target_protocol_ = LLMProtocol::GeminiInteractions;
+  setBinding(FilterStateKeys::BindingResponse, "/v1/projects/acme/locations/us/interactions");
+
+  runSingleDecode(TranscoderProto::FROM_IR, LLMProtocol::GeminiInteractions,
+                  R"({"model":"gemini-3.5-flash","input":"Hi"})", InteractionsPath);
+
+  EXPECT_EQ(local_reply_code_, Http::Code::InternalServerError);
+  EXPECT_THAT(local_reply_details_,
+              testing::HasSubstr("a binding cannot be applied to GEMINI_INTERACTIONS"));
+  EXPECT_EQ(request_headers_.getPathValue(), InteractionsPath);
+  EXPECT_EQ(counterValue("unresolved"), 1);
+  EXPECT_EQ(counterValue("failed"), 0);
+}
+
+// The bypass takes Gemini Interactions on both sides. Bound for a backend of another API, the
+// request still has to be converted, which takes a pack: it is rejected as before.
+TEST_F(TranscoderFilterTest, InteractionsBoundForAnotherApiIsStillRejected) {
+  target_protocol_ = LLMProtocol::AnthropicMessages;
+
+  runSingleDecode(TranscoderProto::TO_IR, LLMProtocol::GeminiInteractions,
+                  R"({"model":"gemini-3.5-flash","input":"Hi"})", InteractionsPath);
+
+  EXPECT_EQ(local_reply_code_, Http::Code::BadRequest);
+  EXPECT_THAT(local_reply_details_,
+              testing::HasSubstr("no transcoding pack registered for GEMINI_INTERACTIONS"));
+  EXPECT_EQ(counterValue("failed"), 1);
+  EXPECT_EQ(counterValue("transcoded"), 0);
+}
+
+// Nor does it take another dialect without a pack: an OpenAI Responses request is rejected as
+// before, though its backend speaks the same API.
+TEST_F(TranscoderFilterTest, AnotherApiWithoutAPackIsStillRejected) {
+  runSingleDecode(TranscoderProto::FROM_IR, LLMProtocol::OpenAiResponses,
+                  R"({"model":"gpt-5","input":"Hi"})", "/v1/responses");
+
+  EXPECT_EQ(local_reply_code_, Http::Code::BadRequest);
+  EXPECT_THAT(local_reply_details_,
+              testing::HasSubstr("no transcoding pack registered for OPENAI_RESPONSES"));
+  EXPECT_EQ(counterValue("failed"), 1);
+  EXPECT_EQ(counterValue("transcoded"), 0);
+}
+
 TEST(UnflattenFieldsTest, JoinsPartialStringChunks) {
   const std::vector<FlattenJsonField> fields = {
       FlattenJsonField({"id"}, "msg_1"),

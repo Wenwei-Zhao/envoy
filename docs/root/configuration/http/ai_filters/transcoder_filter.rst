@@ -57,6 +57,16 @@ end, still receives ``data: [DONE]``. A response or event that cannot be convert
 untranslated, since part of the response may already be on its way to the client, and is
 counted by ``failed``.
 
+``GEMINI_INTERACTIONS`` has no transcoding rules, so a request in it cannot be converted, and one
+bound for a backend of another API is rejected. When its backend speaks ``GEMINI_INTERACTIONS``
+too, there is nothing to convert: the request and its response are forwarded untranslated, never
+take the canonical form, and are not counted by ``transcoded``. The request keeps its path and
+headers. Of the :ref:`instructions <config_http_ai_filters_transcoder_instructions>`, only
+``envoy.ai.model.resolved`` applies to it, on the instance with ``request_handling: FROM_IR``: it
+replaces the ``model`` the request body names, and a request that names none, such as one for an
+agent, is not given one. A binding is not applied to such a request yet, and fails it with a
+``500``, counted by ``unresolved``.
+
 .. _config_http_ai_filters_transcoder_instructions:
 
 Per-request transcoding instructions
@@ -90,7 +100,8 @@ independent, and a key that is not set leaves today's behavior in place.
 ``envoy.ai.model.resolved``
   The model to send upstream in place of the one the client asked for. It reaches the body and
   the rendered path alike. The response still reports the model the client asked for; which
-  backend served it stays with the gateway.
+  backend served it stays with the gateway. A ``GEMINI_INTERACTIONS`` response forwarded
+  untranslated is the exception: it reports the model the backend ran.
 
 A route declares its bindings beside each ``llm_protocol``, in :ref:`request.binding
 <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.RequestPerRoute.binding>` and

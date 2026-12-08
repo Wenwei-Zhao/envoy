@@ -100,6 +100,9 @@ using TranscoderFilterConfigSharedPtr = std::shared_ptr<const TranscoderFilterCo
 // filter state (`HttpFilters::AiProtocolManager::FilterStateKeys`): the backend's dialect, the
 // binding the client's request arrived in, the binding the backend expects, and the model to send
 // upstream. Whatever is not set keeps its route and built-in default.
+//
+// Gemini Interactions has no pack, so its payloads cannot be converted. When the backend speaks
+// it too, they bypass conversion in both directions (see `bypassesConversion()`).
 class TranscoderFilter : public HttpFilters::AiProtocolManager::AiFilter,
                          public Logger::Loggable<Logger::Id::ai_protocol_manager> {
 public:
@@ -136,8 +139,11 @@ private:
   // `target_protocol_`, taken as the client's when neither the route nor filter state names one.
   // Fails (counted as `unresolved`) on a binding that does not parse.
   absl::StatusOr<Instructions> readInstructions();
-  // On failure, `unresolved` says whether the binding needs a value the client's path did not
-  // supply, which is the proxy's configuration at fault rather than the request.
+  // Runs the request leg on `json`. A request that bypasses conversion is left as it is, except
+  // that a `FROM_IR` leg writes the resolved model over the one its body names.
+  // On failure, `unresolved` says whether the proxy's configuration is at fault rather than the
+  // request: a binding needs a value the client's path did not supply, or is set for a request
+  // that bypasses conversion.
   absl::Status transcodeRequest(nlohmann::json& json, const Instructions& instructions,
                                 bool& unresolved);
   // Leaves what a request `ToIr` leg read in this stream's `envoy.ai.binding.read`, for the
@@ -160,6 +166,9 @@ private:
              HttpFilters::AiProtocolManager::PayloadKind kind);
   // What the response legs need beyond the payload.
   HttpFilters::AiProtocolManager::TranscodeContext responseContext() const;
+  // Whether this stream's payloads bypass conversion: the client and the backend both speak
+  // Gemini Interactions.
+  bool bypassesConversion() const;
 
   TranscoderFilterConfigSharedPtr config_;
   // The client's dialect: the route's request protocol.

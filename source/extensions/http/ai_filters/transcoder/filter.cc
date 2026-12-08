@@ -168,7 +168,9 @@ Coroutine::Task<absl::Status> TranscoderFilter::decode(AiRequestReceiver receive
     co_return absl::OkStatus();
   }
 
-  config_->stats().transcoded_.inc();
+  if (!bypassesConversion()) {
+    config_->stats().transcoded_.inc();
+  }
   co_return co_await std::move(propagate_request)(std::move(request));
 }
 
@@ -337,6 +339,29 @@ absl::Status TranscoderFilter::transcodeRequest(nlohmann::json& json,
     return leg.status();
   }
 
+  if (bypassesConversion()) {
+    // No rules run, and the request keeps its path and headers. A `FROM_IR` leg still names the
+    // resolved model, as it does in a request the engine transcodes.
+    ENVOY_LOG(debug, "transcoder: forwarding the GEMINI_INTERACTIONS request untranslated");
+    if (leg->direction != TranscodeDirection::FromIr) {
+      return absl::OkStatus();
+    }
+    // A binding is not applied to such a request yet. It is rejected for now, so that applying it
+    // later changes no configuration's meaning.
+    if (instructions.response_binding != nullptr) {
+      unresolved = true;
+      config_->stats().unresolved_.inc();
+      return absl::FailedPreconditionError("transcoder: a binding cannot be applied to "
+                                           "GEMINI_INTERACTIONS, which has no transcoding pack");
+    }
+    // A request that names no model, such as one for an agent, is not given one.
+    if (const auto model = json.find("model");
+        !instructions.resolved_model.empty() && model != json.end() && model->is_string()) {
+      *model = instructions.resolved_model;
+    }
+    return absl::OkStatus();
+  }
+
   // A `FROM_IR` leg validates against the target's schema inside the engine, so a document the
   // upstream would reject fails here rather than over the network.
   TranscodeContext ctx;
@@ -407,7 +432,10 @@ void TranscoderFilter::recordRead(LlmBindingRead&& read) {
 }
 
 std::optional<TranscodeLeg> TranscoderFilter::responseLeg(PayloadKind kind) {
-  if (config_->responseHandling() == TranscoderProto::DIRECTION_UNSPECIFIED) {
+  // The response to a request that bypassed conversion comes back the same way, so the client
+  // sees the model the backend ran.
+  if (config_->responseHandling() == TranscoderProto::DIRECTION_UNSPECIFIED ||
+      bypassesConversion()) {
     return std::nullopt;
   }
   absl::StatusOr<TranscodeLeg> leg = resolveLeg(config_->responseHandling(), kind);
@@ -443,6 +471,11 @@ TranscodeContext TranscoderFilter::responseContext() const {
   ctx.request_model = request_model_;
   ctx.now_unix_seconds = created_;
   return ctx;
+}
+
+bool TranscoderFilter::bypassesConversion() const {
+  return source_protocol_ == LLMProtocol::GeminiInteractions &&
+         target_protocol_ == LLMProtocol::GeminiInteractions;
 }
 
 } // namespace Transcoder
